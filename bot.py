@@ -9,7 +9,7 @@ from pathlib import Path
 from javascript import On, require, terminate
 from javascript.errors import JavaScriptError
 
-from combat import Combat, HEALING_APPLES, distance_between
+from combat import Combat, HEALING_APPLES, TOTEM, distance_between
 from navigation import Navigation
 
 MODE_LOOT = 'loot'
@@ -17,7 +17,8 @@ MODE_COMBAT = 'combat'
 MODE_FOLLOW = 'follow'
 COMMANDS = 'loot | target [<player_name>] | follow <player_name>'
 GOLDEN_APPLE_TARGET = 64
-BOT_NAMES = ['SocLo', 'LoVuongg']
+TOTEM_LOOT_LIMIT = 20
+BOT_NAMES = ['VuaLo', 'TrumSucCac']
 
 
 logging.basicConfig(
@@ -143,6 +144,11 @@ class Bot:
                 items = list(inventory.items())
                 with self.control_lock:
                     mode, player_name = self.mode, self.player_name
+                if mode == MODE_COMBAT:
+                    try:
+                        self.combat.equip_totem(self.bot, items)
+                    except JavaScriptError as error:
+                        logger.warning('[%s] Could not equip totem: %s', self.name, error.js.partition('\n')[0])
                 healed = self.combat.consume_healing_apple(
                     self.bot, items, self.navigation, combat_mode=mode == MODE_COMBAT, player_name=player_name
                 )
@@ -199,7 +205,7 @@ class Bot:
         }))
 
     def loot_nearby_containers(self):
-        owned, apples = self.loot_inventory()
+        owned, apples, totems = self.loot_inventory()
         if apples >= GOLDEN_APPLE_TARGET:
             if not self.loot_complete:
                 self.finish_looting(apples)
@@ -243,7 +249,7 @@ class Bot:
             window = self.open_loot_window(self.bot, block, timeout=CONTAINER_OPEN_TIMEOUT)
             if window is None:
                 continue
-            valuable = self.loot_container(window, owned, apples)
+            valuable = self.loot_container(window, owned, apples, totems)
             if valuable is None:
                 return
             self.checked_containers[key] = time.monotonic() + CONTAINER_RECHECK_SECONDS
@@ -266,16 +272,19 @@ class Bot:
     def loot_inventory(self):
         owned = {}
         apples = 0
+        totems = 0
         # Mineflayer lists the held stack first in equipment and also includes it in inventory.items().
         equipped = list(self.bot.entity.equipment)[1:]
         for item in (*self.bot.inventory.items(), *equipped):
             name = getattr(item, 'name', '')
             if name in HEALING_APPLES:
                 apples += item.count
+            elif name == TOTEM:
+                totems += item.count
             if self.is_loot(name):
                 kind = self.loot_kind(name)
                 owned[kind] = max(owned.get(kind, -1), self.loot_priority(name))
-        return owned, apples
+        return owned, apples, totems
 
     def finish_looting(self, apples):
         with self.control_lock:
@@ -284,13 +293,13 @@ class Bot:
                 self.navigation.stop()
                 logger.info('[%s] Looting complete: %d golden apples', self.name, apples)
 
-    def loot_container(self, container, owned=None, apples=0):
+    def loot_container(self, container, owned=None, apples=0, totems=0):
         """Return whether anything was taken, or None if the current scan should end."""
         try:
             if self.mode != MODE_LOOT or self.loot_complete:
                 return None
             if owned is None:
-                owned, apples = self.loot_inventory()
+                owned, apples, totems = self.loot_inventory()
             if apples >= GOLDEN_APPLE_TARGET:
                 return None
             contents = container.containerItems()
@@ -306,7 +315,11 @@ class Bot:
                 kind = self.loot_kind(item.name)
                 priority = self.loot_priority(item.name)
                 is_apple = item.name in HEALING_APPLES
-                if not is_apple and priority <= owned.get(kind, -1):
+                is_totem = item.name == TOTEM
+                if is_totem:
+                    if totems >= TOTEM_LOOT_LIMIT:
+                        continue
+                elif not is_apple and priority <= owned.get(kind, -1):
                     continue
                 if self.bot.inventory.emptySlotCount() == 0:
                     break
@@ -332,6 +345,8 @@ class Bot:
                         if apples == GOLDEN_APPLE_TARGET:
                             # Verify the player inventory on the next pass, after the window closes.
                             return None
+                    elif is_totem:
+                        totems += count
             else:
                 return looted
 
@@ -348,7 +363,8 @@ class Bot:
 
     @classmethod
     def is_loot(cls, name):
-        return name in HEALING_APPLES or cls.is_food(name) or any(part in name for part in LOOT_KEYWORDS)
+        return (name == TOTEM or name in HEALING_APPLES or cls.is_food(name)
+                or any(part in name for part in LOOT_KEYWORDS))
 
     @classmethod
     def loot_kind(cls, name):

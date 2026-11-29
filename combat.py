@@ -10,6 +10,7 @@ SWORD_COOLDOWN = 0.65
 SPRINT_RELEASE = 0.15
 SWORD_MATERIALS = ('wooden', 'golden', 'stone', 'copper', 'iron', 'diamond', 'netherite')
 HEALING_APPLES = ('enchanted_golden_apple', 'golden_apple')
+TOTEM = 'totem_of_undying'
 HEALING_HEALTH = 14
 HEALING_RETREAT_DISTANCE = 24.0
 EXPERT_REACTION_SECONDS = 0.05
@@ -52,6 +53,16 @@ class Combat:
     def reset_expert_read(self):
         self.expert_ready = None
         self.target_sample = None
+
+    def equip_totem(self, client, items):
+        totem = next((item for item in items if item.name == TOTEM), None)
+        if totem is None or client.health <= 0 or client.currentWindow is not None:
+            return
+
+        with self.hand_lock:
+            offhand = client.inventory.slots[client.getEquipmentDestSlot('off-hand')]
+            if getattr(offhand, 'name', None) != TOTEM:
+                client.equip(totem, 'off-hand')
 
     def consume_healing_apple(self, client, items, navigation=None, *, combat_mode=False, player_name=None):
         if not 0 < client.health < HEALING_HEALTH:
