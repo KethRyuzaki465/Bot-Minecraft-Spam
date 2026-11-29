@@ -53,7 +53,7 @@ class Combat:
         self.expert_ready = None
         self.target_sample = None
 
-    def consume_healing_apple(self, client, items, navigation=None, *, combat_mode=False):
+    def consume_healing_apple(self, client, items, navigation=None, *, combat_mode=False, player_name=None):
         if not 0 < client.health < HEALING_HEALTH:
             return False
         apples = {item.name: item for item in items if item.name in HEALING_APPLES}
@@ -63,7 +63,7 @@ class Combat:
 
         sprint_jump = False
         if combat_mode and navigation is not None:
-            _, distance = self.find_target(client)
+            _, distance = self.find_target(client, player_name)
             sprint_jump = distance < HEALING_RETREAT_DISTANCE
 
         with self.hand_lock:
@@ -110,13 +110,15 @@ class Combat:
                 client.equip(weapon, 'hand')
                 self.last_weapon_swap = time.monotonic()
 
-    def find_target(self, client):
+    def find_target(self, client, player_name=None, *, for_attack=True):
         target = None
         best = math.inf
         position = client.entity.position
         players = client.players
         for name in players:
-            if name in self.ignore_players or name == self.name or name in self.bot_names:
+            if player_name is not None and name.lower() != player_name:
+                continue
+            if name == self.name or (for_attack and (name in self.ignore_players or name in self.bot_names)):
                 continue
             player = players[name]
             entity = getattr(player, 'entity', None)

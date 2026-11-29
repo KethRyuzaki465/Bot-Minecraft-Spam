@@ -1,18 +1,23 @@
 import json
 import logging
+import re
 import sys
 import threading
 import time
 from pathlib import Path
 
 from javascript import On, require, terminate
+from javascript.errors import JavaScriptError
 
 from combat import Combat, HEALING_APPLES, distance_between
 from navigation import Navigation
 
 MODE_LOOT = 'loot'
 MODE_COMBAT = 'combat'
-BOT_NAMES = ['Sonion0', 'bot_saygex', 'sondulovuong']
+MODE_FOLLOW = 'follow'
+COMMANDS = 'loot | target [<player_name>] | follow <player_name>'
+GOLDEN_APPLE_TARGET = 64
+BOT_NAMES = ['SocLo', 'LoVuongg']
 
 
 logging.basicConfig(
@@ -32,9 +37,18 @@ IGNORE_PLAYERS = CONFIG['ignore_players']
 FOOD_ITEMS = set(CONFIG['food_items'])
 WEAPON_KEYWORDS = tuple(CONFIG['weapon_keywords'])
 LOOT_KEYWORDS = tuple(CONFIG['loot_keywords'] + CONFIG['weapon_keywords'])
+EQUIPMENT_LOOT_PRIORITY = {
+    material: rank for rank, material in enumerate(
+        ('leather', 'wooden', 'golden', 'stone', 'chainmail', 'copper', 'iron', 'diamond', 'netherite'),
+        start=4,
+    )
+}
 CONTAINER_BLOCKS = CONFIG['container_blocks']
 SEARCH_DISTANCE = CONFIG['search_distance']
 INTERACTION_DISTANCE = CONFIG['interaction_distance']
+# Mineflayer waits 20 seconds for windowOpen. A late reply after a bridge timeout can break its I/O thread.
+CONTAINER_OPEN_TIMEOUT = 25
+CONTAINER_RECHECK_SECONDS = 10
 
 
 class Bot:
@@ -43,31 +57,41 @@ class Bot:
         self.host = host
         self.port = port
         self.bot = None
+        self.open_loot_window = None
         self.navigation = None
         self.control_lock = threading.Lock()
         if difficulty is None:
             difficulty = CONFIG.get('bot_difficulty', 'standard')
         self.combat = Combat(self.name, IGNORE_PLAYERS, BOT_NAMES, self.control_lock, difficulty)
         self.mode = MODE_LOOT
+        self.player_name = None
         self.running = False
-        self.checked_containers = set()
+        self.checked_containers = {}
+        self.loot_inventory_priorities = {}
+        self.loot_complete = False
+        self.inventory_full_warned = False
 
-    def set_mode(self, mode):
+    def set_mode(self, mode, player_name=None):
         with self.control_lock:
-            if mode in (MODE_LOOT, MODE_COMBAT) and mode != self.mode:
-                self.mode = mode
+            if mode == MODE_LOOT and self.loot_complete:
+                self.checked_containers.clear()
+                self.loot_complete = False
+            if (mode in (MODE_LOOT, MODE_COMBAT, MODE_FOLLOW)
+                    and (mode, player_name) != (self.mode, self.player_name)):
+                self.mode, self.player_name = mode, player_name
                 self.combat.reset_expert_read()
                 if self.bot is not None:
                     if self.navigation is not None:
                         self.navigation.stop()
                     self.bot.clearControlStates()
-                logger.info('[%s] Mode: %s', self.name, mode)
+                logger.info('[%s] Mode: %s', self.name, f'{mode} {player_name}' if player_name else mode)
             return self.mode
 
     def start(self):
         mineflayer = require('./node_modules/mineflayer/index.js')
         pathfinder = require('./node_modules/mineflayer-pathfinder/index.js')
         retreat_hop = require('./retreat_hop.js')
+        self.open_loot_window = require('./loot_window.js')
         self.running = True
         logger.info('[%s] Connecting to %s:%s with %s difficulty', self.name, self.host, self.port, self.combat.difficulty)
         self.bot = mineflayer.createBot({
@@ -117,8 +141,10 @@ class Bot:
             try:
                 inventory = self.bot.inventory
                 items = list(inventory.items())
+                with self.control_lock:
+                    mode, player_name = self.mode, self.player_name
                 healed = self.combat.consume_healing_apple(
-                    self.bot, items, self.navigation, combat_mode=self.mode == MODE_COMBAT
+                    self.bot, items, self.navigation, combat_mode=mode == MODE_COMBAT, player_name=player_name
                 )
                 if not healed and self.bot.food <= 14:
                     food = next((item for item in items if self.is_food(getattr(item, 'name', ''))), None)
@@ -173,6 +199,22 @@ class Bot:
         }))
 
     def loot_nearby_containers(self):
+        owned, apples = self.loot_inventory()
+        if apples >= GOLDEN_APPLE_TARGET:
+            if not self.loot_complete:
+                self.finish_looting(apples)
+            return
+        if self.loot_complete:
+            self.loot_complete = False
+            self.checked_containers.clear()
+            logger.info('[%s] Golden apples: %d/%d. Resuming looting.', self.name, apples, GOLDEN_APPLE_TARGET)
+        if self.inventory_full_warned and self.bot.inventory.emptySlotCount() == 0:
+            return
+
+        if any(owned.get(kind, -1) < priority for kind, priority in self.loot_inventory_priorities.items()):
+            self.checked_containers.clear()
+        self.loot_inventory_priorities = owned
+
         block_ids = []
         for name in CONTAINER_BLOCKS:
             block = self.bot.registry.blocksByName[name]
@@ -187,7 +229,7 @@ class Bot:
             if not block:
                 continue
             key = self.container_key(block)
-            if key in self.checked_containers:
+            if self.checked_containers.get(key, 0) > time.monotonic():
                 continue
             if (distance_between(self.bot.entity.position, block.position) > INTERACTION_DISTANCE
                     or not self.bot.canSeeBlock(block)):
@@ -198,8 +240,13 @@ class Bot:
                 if self.mode != MODE_LOOT:
                     return
                 self.navigation.stop()
-            valuable = self.loot_container(self.bot.openContainer(block))
-            self.checked_containers.add(key)
+            window = self.open_loot_window(self.bot, block, timeout=CONTAINER_OPEN_TIMEOUT)
+            if window is None:
+                continue
+            valuable = self.loot_container(window, owned, apples)
+            if valuable is None:
+                return
+            self.checked_containers[key] = time.monotonic() + CONTAINER_RECHECK_SECONDS
             if valuable:
                 return
 
@@ -216,22 +263,82 @@ class Bot:
         position = block.position
         return int(position.x), int(position.y), int(position.z)
 
-    @classmethod
-    def has_valuable_items(cls, items):
-        return any(cls.is_loot(getattr(item, 'name', '')) for item in items)
+    def loot_inventory(self):
+        owned = {}
+        apples = 0
+        # Mineflayer lists the held stack first in equipment and also includes it in inventory.items().
+        equipped = list(self.bot.entity.equipment)[1:]
+        for item in (*self.bot.inventory.items(), *equipped):
+            name = getattr(item, 'name', '')
+            if name in HEALING_APPLES:
+                apples += item.count
+            if self.is_loot(name):
+                kind = self.loot_kind(name)
+                owned[kind] = max(owned.get(kind, -1), self.loot_priority(name))
+        return owned, apples
 
-    def loot_container(self, container):
+    def finish_looting(self, apples):
+        with self.control_lock:
+            if self.mode == MODE_LOOT:
+                self.loot_complete = True
+                self.navigation.stop()
+                logger.info('[%s] Looting complete: %d golden apples', self.name, apples)
+
+    def loot_container(self, container, owned=None, apples=0):
+        """Return whether anything was taken, or None if the current scan should end."""
         try:
-            items = list(container.containerItems())
-            if not self.has_valuable_items(items):
-                return False
+            if self.mode != MODE_LOOT or self.loot_complete:
+                return None
+            if owned is None:
+                owned, apples = self.loot_inventory()
+            if apples >= GOLDEN_APPLE_TARGET:
+                return None
+            contents = container.containerItems()
+            if contents is None:
+                return None
+            items = sorted(
+                (item for item in contents if self.is_loot(getattr(item, 'name', ''))),
+                key=lambda item: self.loot_priority(item.name),
+                reverse=True,
+            )
+            looted = False
             for item in items:
-                if self.is_loot(getattr(item, 'name', '')):
-                    try:
-                        container.withdraw(item.type, getattr(item, 'metadata', None), item.count)
-                    except Exception as error:
-                        logger.warning('[%s] Could not withdraw %s: %s', self.name, getattr(item, 'name', 'item'), error)
-            return True
+                kind = self.loot_kind(item.name)
+                priority = self.loot_priority(item.name)
+                is_apple = item.name in HEALING_APPLES
+                if not is_apple and priority <= owned.get(kind, -1):
+                    continue
+                if self.bot.inventory.emptySlotCount() == 0:
+                    break
+                try:
+                    count = item.count if kind == 'food' else 1
+                    if is_apple:
+                        count = min(count, GOLDEN_APPLE_TARGET - apples)
+                    if container.withdraw(item.type, getattr(item, 'metadata', None), count) is False:
+                        return None
+                except Exception as error:
+                    details = error.js if isinstance(error, JavaScriptError) else str(error)
+                    message = details.partition('\n')[0].strip().removeprefix('Error: ')
+                    if message in ('Unable to withdraw, Bot inventory is full.', 'destination full'):
+                        break
+                    logger.warning('[%s] Could not withdraw %s: %s', self.name, item.name,
+                                   message or type(error).__name__)
+                else:
+                    owned[kind] = max(owned.get(kind, -1), priority)
+                    looted = True
+                    self.inventory_full_warned = False
+                    if is_apple:
+                        apples += count
+                        if apples == GOLDEN_APPLE_TARGET:
+                            # Verify the player inventory on the next pass, after the window closes.
+                            return None
+            else:
+                return looted
+
+            if not self.inventory_full_warned:
+                print(f'[{self.name}]: inventory is full', flush=True)
+                self.inventory_full_warned = True
+            return None
         finally:
             container.close()
 
@@ -243,47 +350,82 @@ class Bot:
     def is_loot(cls, name):
         return name in HEALING_APPLES or cls.is_food(name) or any(part in name for part in LOOT_KEYWORDS)
 
+    @classmethod
+    def loot_kind(cls, name):
+        if name in HEALING_APPLES or cls.is_food(name):
+            return 'food'
+        return name.rpartition('_')[2]
+
+    @classmethod
+    def loot_priority(cls, name):
+        if name in HEALING_APPLES:
+            return len(HEALING_APPLES) - HEALING_APPLES.index(name)
+        if cls.is_food(name):
+            return 0
+        return EQUIPMENT_LOOT_PRIORITY.get(name.partition('_')[0], 3)
+
     def chasing(self):
         logger.info('[%s] Chase worker started', self.name)
         while self.running:
             try:
-                if self.mode == MODE_COMBAT:
-                    target, distance = self.combat.find_target(self.bot)
-                    with self.control_lock:
-                        if self.running and self.mode == MODE_COMBAT:
-                            self.combat.tick(self.bot, target, distance, time.monotonic(), self.navigation)
+                with self.control_lock:
+                    if not self.running:
+                        return
+                    if self.mode == MODE_COMBAT:
+                        target, distance = self.combat.find_target(self.bot, self.player_name)
+                        self.combat.tick(self.bot, target, distance, time.monotonic(), self.navigation)
+                    elif self.mode == MODE_FOLLOW and not self.combat.healing:
+                        target, _ = self.combat.find_target(self.bot, self.player_name, for_attack=False)
+                        if target is None or self.bot.health <= 0:
+                            self.navigation.stop()
+                        else:
+                            self.navigation.follow(target)
             except Exception:
                 logger.exception('[%s] Error in chase worker', self.name)
             time.sleep(0.05)
 
 
 def handle_command(roster, command):
-    mode = {'1': MODE_LOOT, '2': MODE_COMBAT}.get(command)
-    if mode:
-        for current in roster:
-            current.set_mode(mode)
+    words = command.split()
+    if not words:
+        return
+    verb, *args = words
+    verb = verb.lower()
+    if verb == 'loot':
+        if args:
+            logger.warning('Usage: loot')
+            return
+        mode = MODE_LOOT
+    elif verb == 'target':
+        if len(args) > 1:
+            logger.warning('Usage: target [<player_name>]')
+            return
+        mode = MODE_COMBAT
+    elif verb == 'follow':
+        if len(args) != 1:
+            logger.warning('Usage: follow <player_name>')
+            return
+        mode = MODE_FOLLOW
+    else:
+        logger.warning('Unknown command %r. Commands: %s', verb, COMMANDS)
+        return
+
+    player_name = args[0] if args else None
+    if player_name is not None and not re.fullmatch(r'[A-Za-z0-9_]{1,16}', player_name):
+        logger.warning('Invalid player name %r. Use 1–16 letters, digits, or underscores.', player_name)
+        return
+    for current in roster:
+        current.set_mode(mode, player_name.lower() if player_name else None)
 
 
 def read_commands():
-    logger.info('Press 1 for loot mode or 2 for combat mode for all bots.')
+    logger.info('Type a command and press Enter. Commands: %s', COMMANDS)
     try:
-        if sys.platform == 'win32':
-            import msvcrt
-            while True:
-                command = msvcrt.getwch()
-                if command == '\x03':
-                    for bot in bots:
-                        bot.running = False
-                    return
-                handle_command(bots, command)
-        else:
-            while True:
-                command = sys.stdin.read(1)
-                if not command:
-                    return
-                handle_command(bots, command)
-    except (EOFError, KeyboardInterrupt):
-        return
+        for line in sys.stdin:
+            handle_command(bots, line)
+    except KeyboardInterrupt:
+        for bot in bots:
+            bot.running = False
 
 
 def main():
