@@ -1,13 +1,15 @@
 {
-  "host": "localhost",
+  "host": "26.95.53.170",
   "port": 11111,
-  "bot_difficulty": "expert",
   "ignore_players": [
     "HanBelgei",
     "KIMOCHURA",
     "Cugoson1",
     "Songocu",
-    "Nyxaris"
+    "Nyxaris",
+    "lucasbrave",
+    "SikeMaTuy",
+    "SikeThuocLa"
   ],
   "food_items": [
     "bread",

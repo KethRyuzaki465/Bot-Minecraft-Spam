@@ -4,6 +4,9 @@ vexbot_PVP_Training/
 AI_CONTEXT/
 __pycache__/
 test_bot.py
-test_retreat_hop.js
 package.json
 test_loot_window.js
+test_combat_tick.js
+test_vex_movement.js
+test_healing_retreat.js
+test_retreat_heading.js

@@ -9,8 +9,7 @@ from pathlib import Path
 from javascript import On, require, terminate
 from javascript.errors import JavaScriptError
 
-from combat import Combat, HEALING_APPLES, TOTEM, distance_between
-from navigation import Navigation
+from navigation import Navigation, distance_between
 
 MODE_LOOT = 'loot'
 MODE_COMBAT = 'combat'
@@ -18,7 +17,9 @@ MODE_FOLLOW = 'follow'
 COMMANDS = 'loot | target [<player_name>] | follow <player_name>'
 GOLDEN_APPLE_TARGET = 64
 TOTEM_LOOT_LIMIT = 20
-BOT_NAMES = ['VuaLo', 'TrumSucCac']
+HEALING_APPLES = ('enchanted_golden_apple', 'golden_apple')
+TOTEM = 'totem_of_undying'
+BOT_NAMES = ['KIMOCHURA']
 
 
 logging.basicConfig(
@@ -53,7 +54,7 @@ CONTAINER_RECHECK_SECONDS = 10
 
 
 class Bot:
-    def __init__(self, name, host, port, *, difficulty=None):
+    def __init__(self, name, host, port):
         self.name = name
         self.host = host
         self.port = port
@@ -61,9 +62,7 @@ class Bot:
         self.open_loot_window = None
         self.navigation = None
         self.control_lock = threading.Lock()
-        if difficulty is None:
-            difficulty = CONFIG.get('bot_difficulty', 'standard')
-        self.combat = Combat(self.name, IGNORE_PLAYERS, BOT_NAMES, self.control_lock, difficulty)
+        self.combat = None
         self.mode = MODE_LOOT
         self.player_name = None
         self.running = False
@@ -79,22 +78,24 @@ class Bot:
                 self.loot_complete = False
             if (mode in (MODE_LOOT, MODE_COMBAT, MODE_FOLLOW)
                     and (mode, player_name) != (self.mode, self.player_name)):
-                self.mode, self.player_name = mode, player_name
-                self.combat.reset_expert_read()
                 if self.bot is not None:
                     if self.navigation is not None:
                         self.navigation.stop()
                     self.bot.clearControlStates()
+                if self.combat is not None:
+                    self.combat.setMode(mode, player_name)
+                self.mode, self.player_name = mode, player_name
                 logger.info('[%s] Mode: %s', self.name, f'{mode} {player_name}' if player_name else mode)
             return self.mode
 
     def start(self):
         mineflayer = require('./node_modules/mineflayer/index.js')
         pathfinder = require('./node_modules/mineflayer-pathfinder/index.js')
-        retreat_hop = require('./retreat_hop.js')
         self.open_loot_window = require('./loot_window.js')
+        install_combat = require('./combat_tick.js')
+        install_movement = require('./vex_movement.js')
         self.running = True
-        logger.info('[%s] Connecting to %s:%s with %s difficulty', self.name, self.host, self.port, self.combat.difficulty)
+        logger.info('[%s] Connecting to %s:%s', self.name, self.host, self.port)
         self.bot = mineflayer.createBot({
             'host': self.host,
             'port': self.port,
@@ -117,10 +118,14 @@ class Bot:
             if workers_started:
                 return
             with self.control_lock:
-                self.navigation = Navigation(self.bot, pathfinder, retreat_hop)
+                self.navigation = Navigation(self.bot, pathfinder, install_movement(self.bot))
+                self.combat = install_combat(
+                    self.bot, [*IGNORE_PLAYERS, *BOT_NAMES],
+                    self.navigation.travel,
+                )
+                self.combat.setMode(self.mode, self.player_name)
             workers_started = True
-            logger.info('[%s] Spawned; starting workers', self.name)
-            threading.Thread(target=self.chasing, daemon=True).start()
+            logger.info('[%s] Spawned; starting inventory worker', self.name)
             threading.Thread(target=self.inventory, daemon=True).start()
 
         @On(self.bot, 'error')
@@ -140,53 +145,7 @@ class Bot:
         logger.info('[%s] Inventory worker started', self.name)
         while self.running:
             try:
-                inventory = self.bot.inventory
-                items = list(inventory.items())
-                with self.control_lock:
-                    mode, player_name = self.mode, self.player_name
-                if mode == MODE_COMBAT:
-                    try:
-                        self.combat.equip_totem(self.bot, items)
-                    except JavaScriptError as error:
-                        logger.warning('[%s] Could not equip totem: %s', self.name, error.js.partition('\n')[0])
-                healed = self.combat.consume_healing_apple(
-                    self.bot, items, self.navigation, combat_mode=mode == MODE_COMBAT, player_name=player_name
-                )
-                if not healed and self.bot.food <= 14:
-                    food = next((item for item in items if self.is_food(getattr(item, 'name', ''))), None)
-                    if food is not None:
-                        with self.combat.hand_lock:
-                            self.bot.equip(food, 'hand')
-                            self.combat.last_weapon_swap = time.monotonic()
-                            self.bot.consume()
-
-                armor = {
-                    destination: self.bot.inventory.slots[self.bot.getEquipmentDestSlot(destination)]
-                    for destination in ('head', 'torso', 'legs', 'feet')
-                }
-                weapons = []
-                for item in items:
-                    name = getattr(item, 'name', '')
-                    if 'helmet' in name:
-                        destination = 'head'
-                    elif 'chestplate' in name:
-                        destination = 'torso'
-                    elif 'leggings' in name:
-                        destination = 'legs'
-                    elif 'boots' in name:
-                        destination = 'feet'
-                    elif self.is_weapon(name):
-                        weapons.append(item)
-                        continue
-                    else:
-                        continue
-                    if not armor[destination]:
-                        self.bot.equip(item, destination)
-                        armor[destination] = item
-
-                if weapons:
-                    self.combat.equip_weapon(self.bot, weapons, prefer_sword=self.mode == MODE_COMBAT)
-
+                self.combat.upkeep(list(FOOD_ITEMS), list(WEAPON_KEYWORDS))
                 if self.mode == MODE_LOOT:
                     self.loot_nearby_containers()
             except Exception:
@@ -357,10 +316,6 @@ class Bot:
         finally:
             container.close()
 
-    @staticmethod
-    def is_weapon(name):
-        return any(part in name for part in WEAPON_KEYWORDS)
-
     @classmethod
     def is_loot(cls, name):
         return (name == TOTEM or name in HEALING_APPLES or cls.is_food(name)
@@ -379,26 +334,6 @@ class Bot:
         if cls.is_food(name):
             return 0
         return EQUIPMENT_LOOT_PRIORITY.get(name.partition('_')[0], 3)
-
-    def chasing(self):
-        logger.info('[%s] Chase worker started', self.name)
-        while self.running:
-            try:
-                with self.control_lock:
-                    if not self.running:
-                        return
-                    if self.mode == MODE_COMBAT:
-                        target, distance = self.combat.find_target(self.bot, self.player_name)
-                        self.combat.tick(self.bot, target, distance, time.monotonic(), self.navigation)
-                    elif self.mode == MODE_FOLLOW and not self.combat.healing:
-                        target, _ = self.combat.find_target(self.bot, self.player_name, for_attack=False)
-                        if target is None or self.bot.health <= 0:
-                            self.navigation.stop()
-                        else:
-                            self.navigation.follow(target)
-            except Exception:
-                logger.exception('[%s] Error in chase worker', self.name)
-            time.sleep(0.05)
 
 
 def handle_command(roster, command):
