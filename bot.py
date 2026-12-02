@@ -92,7 +92,7 @@ class Bot:
         mineflayer = require('./node_modules/mineflayer/index.js')
         pathfinder = require('./node_modules/mineflayer-pathfinder/index.js')
         self.open_loot_window = require('./loot_window.js')
-        install_combat = require('./combat_tick.js')
+        install_combat = require('./combat_module/sword_pvp_controller.js')
         install_movement = require('./vex_movement.js')
         self.running = True
         logger.info('[%s] Connecting to %s:%s', self.name, self.host, self.port)
@@ -121,7 +121,7 @@ class Bot:
                 self.navigation = Navigation(self.bot, pathfinder, install_movement(self.bot))
                 self.combat = install_combat(
                     self.bot, [*IGNORE_PLAYERS, *BOT_NAMES],
-                    self.navigation.travel,
+                    self.navigation.travel, CONFIG.get('combat_reach_flips', 0),
                 )
                 self.combat.setMode(self.mode, self.player_name)
             workers_started = True
