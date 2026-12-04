@@ -63,7 +63,7 @@ class VexMovements extends Movements {
   }
 }
 
-module.exports = function installMovement (bot) {
+module.exports = function installMovement (bot, waterExitMining = true, waterBucketClutch = true) {
   let lastGoal
   let x
   let z
@@ -93,5 +93,8 @@ module.exports = function installMovement (bot) {
   bot.pathfinder.enablePathShortcut = false
   bot.on('physicsTick', recover)
   bot.once('end', () => bot.removeListener('physicsTick', recover))
-  return { travel: new VexMovements(bot, true), walk: new VexMovements(bot, false) }
+  const travel = new VexMovements(bot, true)
+  travel.waterExitMining = waterExitMining
+  travel.waterBucketClutch = waterBucketClutch
+  return { travel, walk: new VexMovements(bot, false) }
 }

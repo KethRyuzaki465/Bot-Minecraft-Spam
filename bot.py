@@ -17,9 +17,12 @@ MODE_FOLLOW = 'follow'
 COMMANDS = 'loot | target [<player_name>] | follow <player_name>'
 GOLDEN_APPLE_TARGET = 64
 TOTEM_LOOT_LIMIT = 20
+ROCKET_LOOT_LIMIT = 128
+FIREWORK_ROCKET = 'firework_rocket'
+AERIAL_GEAR = ('elytra', 'mace')
 HEALING_APPLES = ('enchanted_golden_apple', 'golden_apple')
 TOTEM = 'totem_of_undying'
-BOT_NAMES = ['KIMOCHURA']
+BOT_NAMES = ['Lechu_fan', 'nasagaming1204']
 
 
 logging.basicConfig(
@@ -118,7 +121,10 @@ class Bot:
             if workers_started:
                 return
             with self.control_lock:
-                self.navigation = Navigation(self.bot, pathfinder, install_movement(self.bot))
+                profiles = install_movement(
+                    self.bot, CONFIG.get('water_exit_mining', True), CONFIG.get('water_bucket_clutch', True),
+                )
+                self.navigation = Navigation(self.bot, pathfinder, profiles)
                 self.combat = install_combat(
                     self.bot, [*IGNORE_PLAYERS, *BOT_NAMES],
                     self.navigation.travel, CONFIG.get('combat_reach_flips', 0),
@@ -134,7 +140,8 @@ class Bot:
 
         @On(self.bot, 'kicked')
         def kicked(*args):
-            logger.warning('[%s] Kicked: %s', self.name, args[-1] if args else 'unknown')
+            reason = args[-2] if len(args) >= 2 else (args[0] if args else 'unknown')
+            logger.warning('[%s] Kicked: %s', self.name, reason)
 
         @On(self.bot, 'end')
         def end(*args):
@@ -146,7 +153,7 @@ class Bot:
         while self.running:
             try:
                 self.combat.upkeep(list(FOOD_ITEMS), list(WEAPON_KEYWORDS))
-                if self.mode == MODE_LOOT:
+                if self.mode == MODE_LOOT and not self.combat.busy():
                     self.loot_nearby_containers()
             except Exception:
                 logger.exception('[%s] Error in inventory worker', self.name)
@@ -165,14 +172,18 @@ class Bot:
 
     def loot_nearby_containers(self):
         owned, apples, totems = self.loot_inventory()
-        if apples >= GOLDEN_APPLE_TARGET:
+        if (apples >= GOLDEN_APPLE_TARGET and all(name in owned for name in AERIAL_GEAR)
+                and owned.get(FIREWORK_ROCKET, 0) >= ROCKET_LOOT_LIMIT):
             if not self.loot_complete:
                 self.finish_looting(apples)
             return
         if self.loot_complete:
             self.loot_complete = False
             self.checked_containers.clear()
-            logger.info('[%s] Golden apples: %d/%d. Resuming looting.', self.name, apples, GOLDEN_APPLE_TARGET)
+            if apples < GOLDEN_APPLE_TARGET:
+                logger.info('[%s] Golden apples: %d/%d. Resuming looting.', self.name, apples, GOLDEN_APPLE_TARGET)
+            else:
+                logger.info('[%s] Aerial combat supplies depleted. Resuming looting.', self.name)
         if self.inventory_full_warned and self.bot.inventory.emptySlotCount() == 0:
             return
 
@@ -240,6 +251,9 @@ class Bot:
                 apples += item.count
             elif name == TOTEM:
                 totems += item.count
+            elif name == FIREWORK_ROCKET:
+                owned[name] = owned.get(name, 0) + item.count
+                continue
             if self.is_loot(name):
                 kind = self.loot_kind(name)
                 owned[kind] = max(owned.get(kind, -1), self.loot_priority(name))
@@ -250,7 +264,7 @@ class Bot:
             if self.mode == MODE_LOOT:
                 self.loot_complete = True
                 self.navigation.stop()
-                logger.info('[%s] Looting complete: %d golden apples', self.name, apples)
+                logger.info('[%s] Looting complete: %d golden apples and aerial combat supplies', self.name, apples)
 
     def loot_container(self, container, owned=None, apples=0, totems=0):
         """Return whether anything was taken, or None if the current scan should end."""
@@ -259,8 +273,6 @@ class Bot:
                 return None
             if owned is None:
                 owned, apples, totems = self.loot_inventory()
-            if apples >= GOLDEN_APPLE_TARGET:
-                return None
             contents = container.containerItems()
             if contents is None:
                 return None
@@ -275,17 +287,26 @@ class Bot:
                 priority = self.loot_priority(item.name)
                 is_apple = item.name in HEALING_APPLES
                 is_totem = item.name == TOTEM
-                if is_totem:
+                is_rocket = item.name == FIREWORK_ROCKET
+                if apples >= GOLDEN_APPLE_TARGET and not is_rocket and item.name not in AERIAL_GEAR:
+                    continue
+                if is_rocket:
+                    count = min(item.count, ROCKET_LOOT_LIMIT - owned.get(FIREWORK_ROCKET, 0))
+                elif is_apple:
+                    count = min(item.count, GOLDEN_APPLE_TARGET - apples)
+                elif is_totem:
                     if totems >= TOTEM_LOOT_LIMIT:
                         continue
-                elif not is_apple and priority <= owned.get(kind, -1):
+                    count = 1
+                elif priority <= owned.get(kind, -1):
+                    continue
+                else:
+                    count = item.count if kind == 'food' else 1
+                if count <= 0:
                     continue
                 if self.bot.inventory.emptySlotCount() == 0:
                     break
                 try:
-                    count = item.count if kind == 'food' else 1
-                    if is_apple:
-                        count = min(count, GOLDEN_APPLE_TARGET - apples)
                     if container.withdraw(item.type, getattr(item, 'metadata', None), count) is False:
                         return None
                 except Exception as error:
@@ -296,7 +317,10 @@ class Bot:
                     logger.warning('[%s] Could not withdraw %s: %s', self.name, item.name,
                                    message or type(error).__name__)
                 else:
-                    owned[kind] = max(owned.get(kind, -1), priority)
+                    if is_rocket:
+                        owned[FIREWORK_ROCKET] = owned.get(FIREWORK_ROCKET, 0) + count
+                    else:
+                        owned[kind] = max(owned.get(kind, -1), priority)
                     looted = True
                     self.inventory_full_warned = False
                     if is_apple:
@@ -318,7 +342,8 @@ class Bot:
 
     @classmethod
     def is_loot(cls, name):
-        return (name == TOTEM or name in HEALING_APPLES or cls.is_food(name)
+        return (name in (TOTEM, FIREWORK_ROCKET, 'water_bucket') or name in AERIAL_GEAR
+                or name in HEALING_APPLES or cls.is_food(name)
                 or any(part in name for part in LOOT_KEYWORDS))
 
     @classmethod

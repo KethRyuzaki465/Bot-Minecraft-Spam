@@ -1,25 +1,46 @@
 'use strict'
 
 const { GoalFollow } = require('mineflayer-pathfinder').goals
-const createHealingRetreat = require('./healing_retreat')
+const { createController: createHealingController } = require('./healing_retreat')
 const BunnyHopController = require('./bunny_hop_controller')
 const WTapController = require('./w_tap_controller')
 const SwingReach = require('./swing_reach')
 const StrafeController = require('./strafe_controller')
+const isFullAi = require('./full_ai')
+const createSpecialCombat = require('./mace_elytra_controller')
+const createDiveForecast = require('./dive_forecast')
+const chaseSpread = require('./chase_spread')
+const FightState = require('./fight_state')
+const createWaterExit = require('./water_exit')
+const createWaterBucketClutch = require('./water_bucket_clutch_controller')
 
-const APPROACH = 3
+const APPROACH = 2
 const BACKSTEP = 2
 const SPRINT_HOLD = 150
 const SPRINT_RELEASE = 170
-const HEALING_HEALTH = 10
-const HEALING_SPRINT_MS = 600
-const HEALING_APPLES = ['enchanted_golden_apple', 'golden_apple']
 const TOTEM = 'totem_of_undying'
 const SHIELD = 'shield'
 const SWORD_MATERIALS = ['wooden', 'golden', 'stone', 'copper', 'iron', 'diamond', 'netherite']
+const GROUND_STATE_PACKETS = ['rel_entity_move', 'entity_move_look', 'entity_look', 'entity_teleport', 'sync_entity_position']
 const ARMOR_SLOTS = [['helmet', 'head'], ['chestplate', 'torso'], ['leggings', 'legs'], ['boots', 'feet']]
+const PLAYER_COMMANDS_1_21_11 = new Map([
+  [3, 'start_sprinting'],
+  [4, 'stop_sprinting'],
+  [8, 'start_fall_flying'],
+  ['start_elytra_flying', 'start_fall_flying']
+])
 
 module.exports = function installCombat (bot, excludedNames, travel, reachFlips = 0, clock = () => performance.now(), random = Math.random) {
+  const version12111 = bot.version === '1.21.11'
+  if (version12111) {
+    // Mineflayer 4.39 uses legacy ordinals for these commands on 1.21.11.
+    const client = bot._client
+    const write = client.write.bind(client)
+    client.write = (name, params) => {
+      const actionId = name === 'entity_action' ? PLAYER_COMMANDS_1_21_11.get(params.actionId) : undefined
+      return write(name, actionId === undefined ? params : { ...params, actionId })
+    }
+  }
   const excluded = new Set([...excludedNames, bot.username])
   const bunnyHop = new BunnyHopController(bot, random)
   const wTap = new WTapController()
@@ -31,12 +52,9 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   const absorptionKey = metadataKeys.indexOf('player_absorption')
   const swings = new WeakMap()
   const hurts = new WeakMap()
+  const remoteGround = new WeakMap()
   let mode = 'loot'
   let playerName = null
-  let recovery = null
-  let nextHealAt = -Infinity
-  let retreatMovement = null
-  let finishSprint = null
   let upkeep = null
   let ended = false
   let handBusy = false
@@ -63,6 +81,65 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   let shieldBaitAt = 0
   let dodgeUntil = 0
   let jumpResetAt = 0
+  let waterControl = false
+  let pausedWaterGoal = null
+  const waterExit = createWaterExit(bot, claimWater, travel.waterExitMining !== false)
+  const waterClutch = createWaterBucketClutch(bot, () => claimWater(true))
+  const fight = new FightState()
+  const groundOf = entity => remoteGround.get(entity) ?? entity.onGround
+  const forecast = createDiveForecast(bot, groundOf)
+  const special = createSpecialCombat(bot, {
+    claim () {
+      chaseSpread.stop(bot)
+      stopPath()
+      lowerShield()
+      bot.clearControlStates()
+      controlling = true
+      critUntil = null
+      sprintHitTarget = null
+    },
+    aim: (target, range = swingReach.serverReach(bot.entity)) => swingReach.aim(bot.entity, target, range),
+    attack (target) {
+      bot.attack(target)
+      lastAttack = clock()
+      wTap.onAttack()
+      swingReach.onAttack()
+    },
+    blocked: target => activeItem(target)?.name,
+    velocityOf: forecast.velocityOf,
+    groundOf
+  })
+
+  const healing = createHealingController(bot, {
+    beforeHeal () {
+      release()
+      if (bot.pathfinder.goal) bot.pathfinder.setGoal(null)
+      bot.clearControlStates()
+    },
+    shieldInUse: () => activeItem(bot.entity)?.name === SHIELD,
+    async knockback (target, current) {
+      const aim = swingReach.aim(bot.entity, target, 4)
+      if (!aim) return false
+      await bot.lookAt(aim, true)
+      if (!current() || target.isValid === false) return false
+      bot.setControlState('sprint', true)
+      try {
+        bot.attack(target)
+      } finally {
+        bot.setControlState('sprint', false)
+      }
+      return true
+    }
+  })
+
+  function tickHealing (target) {
+    return healing.tick({
+      inCombat: mode === 'combat',
+      target,
+      targetHp: target?.metadata?.[healthKey],
+      shieldBroken: clock() < shieldDisabledUntil
+    })
+  }
 
   function stopPath () {
     const pathfinder = bot.pathfinder
@@ -71,6 +148,48 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     }
     if (ownedGoal) bunnyHop.reset()
     ownedGoal = goalKey = null
+  }
+
+  function claimWater (stop = false) {
+    if (healing.busy()) healing.abort()
+    const goal = bot.pathfinder.goal
+    if (goal) {
+      pausedWaterGoal = goal
+      bot.pathfinder.setGoal(null)
+      bunnyHop.reset()
+    }
+    lowerShield()
+    if (!waterControl || stop) bot.clearControlStates()
+    waterControl = true
+  }
+
+  function releaseWater (resume) {
+    if (waterControl) bot.clearControlStates()
+    waterControl = false
+    if (resume && pausedWaterGoal && !bot.pathfinder.goal) {
+      bot.pathfinder.setGoal(pausedWaterGoal, pausedWaterGoal === ownedGoal)
+    }
+    pausedWaterGoal = null
+  }
+
+  function swimGoal (goal) {
+    if (!goal) return null
+    const position = goal.entity?.position ?? goal.pos
+    if (position) return position
+    if (goal.goals) {
+      let closest = null
+      for (const child of goal.goals) {
+        const candidate = swimGoal(child)
+        if (candidate && (!closest || bot.entity.position.distanceTo(candidate) < bot.entity.position.distanceTo(closest))) {
+          closest = candidate
+        }
+      }
+      return closest
+    }
+    if ([goal.x, goal.y, goal.z].every(Number.isFinite)) {
+      return bot.entity.position.scaled(0).offset(goal.x, goal.y, goal.z)
+    }
+    return null
   }
 
   function moveTo (key, makeGoal, movements, dynamic = false) {
@@ -83,6 +202,11 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   }
 
   function release () {
+    waterExit.pause()
+    releaseWater(false)
+    special.reset()
+    chaseSpread.stop(bot)
+    fight.select(null)
     stopPath()
     lowerShield()
     if (controlling) bot.clearControlStates()
@@ -103,7 +227,9 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     critUntil = null
     lowerShield()
     controlling = false
-    moveTo(target, () => new GoalFollow(target, following ? 2.5 : 1), travel, true)
+    if (!following && distance > 7) chaseSpread.track(bot, target)
+    else chaseSpread.stop(bot)
+    moveTo(target, () => following ? new GoalFollow(target, 2.5) : new chaseSpread.GoalChase(bot, target), travel, true)
     bunnyHop.tick(distance > 6 && bot.pathfinder.isMoving())
   }
 
@@ -132,6 +258,8 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     let attacker = null
     let following = false
     let nearby = 0
+    const locked = mode === 'combat' ? special.pursuitTarget() : null
+    let pursuit = null
     for (const [name, player] of Object.entries(bot.players)) {
       const entity = player.entity
       if (name === bot.username || !entity?.position || entity.isValid === false) continue
@@ -144,6 +272,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
       }
       if (mode === 'follow' ? !matchesOrder || player.gamemode === 3 || player.gamemode === 'spectator'
         : !attackable || (playerName !== null && !matchesOrder)) continue
+      if (entity === locked) pursuit = { target: entity, distance: gap, ping: player.ping ?? 0 }
       const priority = gap - (isEating(activeItem(entity)) ? 20 : 0) -
         ((entity.metadata?.[healthKey] ?? Infinity) <= 6 ? 10 : 0)
       if (priority < score) {
@@ -154,6 +283,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
         following = mode === 'follow'
       }
     }
+    if (pursuit) return { ...pursuit, nearby, following: false }
     if (attacker && mode === 'combat' && (playerName === null || attacker.distance <= 8)) {
       return { ...attacker, nearby, following: false }
     }
@@ -274,24 +404,46 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
 
   function tick () {
     tickNumber++
-    if (mode === 'loot' || attackQueued) return
     const entity = bot.entity
-    if (!entity || bot.health <= 0) return release()
-    if (recovery) {
-      if (!retreatMovement?.()) finishSprint?.()
-      return
+    if (!entity || bot.health <= 0) {
+      healing.abort()
+      return release()
     }
-    if (!upkeep && !handBusy && !bot.currentWindow && bot.health < HEALING_HEALTH && clock() >= nextHealAt) {
-      const apple = healingApple(bot.inventory.items())
-      if (apple) {
-        startHealing(apple).catch(error => bot.emit('error', error))
-        return
-      }
+    if (attackQueued || special.pending()) return
+    const inventoryFree = !upkeep && !handBusy && !bot.currentWindow
+    if (travel.waterBucketClutch !== false &&
+      waterClutch.tick(tickNumber, inventoryFree && !waterExit.busy() && !healing.handBusy(), special.active())) {
+      waterExit.pause()
+      return
     }
     const now = clock()
     const maxReach = swingReach.serverReach(entity)
-    const { target, distance, following, nearby, ping } = findTarget(now, maxReach)
+    const { target, distance, following, nearby, ping } = mode === 'loot' ? {} : findTarget(now, maxReach)
+    if (!healing.busy() && !upkeep && !handBusy && special.cleanup(target)) return
+    const waterGoal = target && (following || distance > maxReach || target.position.y - entity.position.y > 1.2)
+      ? target.position : swimGoal(bot.pathfinder.goal ?? pausedWaterGoal)
+    if (!healing.busy() && !special.active() && waterExit.tick(waterGoal, tickNumber, inventoryFree)) return
+    releaseWater(true)
+    if (mode === 'loot' && !healing.busy()) return
+    if ((healing.busy() || (!upkeep && !handBusy)) && tickHealing(following ? null : target)) return
+    if (mode === 'loot') return
+    const dive = forecast.update(isAttackable, tickNumber)
+    if (inventoryFree && dive && dive.damage * 1.15 >= bot.health + (entity.metadata?.[absorptionKey] ?? 0)) {
+      const totem = bot.inventory.items().find(item => item.name === TOTEM)
+      if (totem && bot.inventory.slots[bot.getEquipmentDestSlot('off-hand')]?.name !== TOTEM) {
+        lowerShield()
+        withHand(() => bot.equip(totem, 'off-hand')).catch(error => bot.emit('error', error))
+        return
+      }
+    }
     if (!target) return release()
+    fight.select(following ? null : target)
+    if (inventoryFree && special.tick(target, distance, following, tickNumber,
+      now - Math.max(lastAttack, lastSwap), fight.inCombo(tickNumber))) return
+    if (special.active()) {
+      if (bot.currentWindow) special.reset()
+      return
+    }
     if (following) {
       if (targetEntity) release()
       return follow(target, distance, true)
@@ -309,6 +461,12 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
       dodgeUntil = 0
       read = { blocking: false, swing: swings.get(target) ?? -Infinity, hold: 0, punishUntil: 0, answerUntil: 0 }
     }
+    if (!isFullAi(entity, target, distance, {
+      onGround: remoteGround.get(target) ?? target.onGround,
+      autoSpinAttack: Boolean(target.metadata?.[useFlags] & 0x04)
+    })) return follow(target, distance)
+    chaseSpread.stop(bot)
+
     const weapon = bot.heldItem?.name ?? ''
     const sword = weapon.endsWith('_sword')
     const axe = weapon.endsWith('_axe')
@@ -483,53 +641,9 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     }
   }
 
-  async function heal (apple) {
-    try {
-      release()
-      if (bot.pathfinder.goal) bot.pathfinder.setGoal(null)
-      bot.clearControlStates()
-      if (mode === 'combat') {
-        const retreat = createHealingRetreat(bot)
-        retreatMovement = () => retreat(findTarget().target, finishSprint !== null)
-        controlling = true
-        retreatMovement()
-      }
-      await bot.equip(apple, 'hand')
-      if (retreatMovement && bot.health > 0 && !ended) {
-        await new Promise(resolve => {
-          finishSprint = () => {
-            clearTimeout(timer)
-            finishSprint = null
-            resolve()
-          }
-          const timer = setTimeout(finishSprint, bot.health <= 6 ? 200 : HEALING_SPRINT_MS)
-          if (!retreatMovement()) finishSprint()
-        })
-        if (!ended) bot.setControlState('sprint', false)
-      }
-      if (!ended && bot.health > 0) await consumeHeld()
-    } finally {
-      finishSprint?.()
-      retreatMovement = null
-      lastSwap = clock()
-      nextHealAt = lastSwap + 2000
-      release()
-    }
-  }
-
-  function healingApple (items) {
-    return items.find(item => item.name === HEALING_APPLES[0]) ?? items.find(item => item.name === HEALING_APPLES[1])
-  }
-
-  function startHealing (apple) {
-    recovery = withHand(() => heal(apple)).finally(() => { recovery = null })
-    return recovery
-  }
-
   async function maintainInventory (foodNames, weaponKeywords) {
-    const alreadyHealing = recovery !== null
-    if (alreadyHealing) await recovery
-    if (!bot.entity || bot.health <= 0 || bot.currentWindow || ended) return
+    if (healing.busy() || special.active() || special.pending() || waterClutch.busy() || waterExit.busy() ||
+        handBusy || !bot.entity || bot.health <= 0 || bot.currentWindow || ended) return
     const items = bot.inventory.items()
     if (mode === 'combat' || mode === 'follow') {
       const preferred = items.find(item => item.name === TOTEM) ?? items.find(item => item.name === SHIELD)
@@ -545,10 +659,9 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     }
 
     if (ended || bot.health <= 0 || bot.currentWindow) return
-    const apple = !alreadyHealing && bot.health < HEALING_HEALTH && clock() >= nextHealAt && healingApple(items)
-    if (apple) {
-      await startHealing(apple)
-    } else if (!alreadyHealing && bot.food <= 14) {
+    const selection = mode === 'loot' ? null : findTarget()
+    if (!attackQueued && tickHealing(selection?.following ? null : selection?.target)) return
+    if (bot.food <= 14) {
       const food = items.find(item => foodNames.includes(item.name))
       if (food) {
         lowerShield()
@@ -603,6 +716,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     if (!entity) return
     const now = clock()
     hurts.set(entity, now)
+    fight.hurt(bot.entity, entity, source, tickNumber)
     if (entity !== bot.entity || !source || mode === 'loot') return
     for (const [name, player] of Object.entries(bot.players)) {
       if (player.entity === source && isAttackable(name, player)) {
@@ -613,30 +727,51 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   }
 
   function onCooldown ({ cooldownGroup, cooldownTicks }) {
+    if (cooldownGroup === 'minecraft:wind_charge' || cooldownGroup === 'wind_charge') {
+      special.windCooldown(tickNumber + cooldownTicks)
+    }
     if (cooldownGroup !== 'minecraft:shield' && cooldownGroup !== 'shield') return
     shieldDisabledUntil = clock() + cooldownTicks * 50
     if (shielding && cooldownTicks > 0) shieldPunishUntil = tickNumber + 8
+  }
+
+  function onRemoteGround ({ entityId, onGround }) {
+    const entity = bot.entities?.[entityId]
+    // Mineflayer applies remote movement without updating the entity's onGround field.
+    if (entity && entity !== bot.entity && typeof onGround === 'boolean') remoteGround.set(entity, onGround)
+  }
+
+  function onLocalVelocity ({ entityId, velocity }) {
+    // The 1.21.11 decoder already returns blocks per tick. Mineflayer divides them by 8000 again.
+    if (bot.entity?.id === entityId) bot.entity.velocity.set(velocity.x, velocity.y, velocity.z)
   }
 
   bot.on('physicsTick', onTick)
   bot.on('entitySwingArm', onSwing)
   bot.on('entityHurt', onHurt)
   bot._client?.on('set_cooldown', onCooldown)
+  if (version12111) bot._client.on('entity_velocity', onLocalVelocity)
+  for (const packet of GROUND_STATE_PACKETS) bot._client?.on(packet, onRemoteGround)
   bot.once('end', () => {
     ended = true
-    retreatMovement = null
-    finishSprint?.()
+    waterExit.end()
+    waterClutch.end()
+    special.end()
+    chaseSpread.stop(bot)
+    healing.abort()
     bot.removeListener('physicsTick', onTick)
     bot.removeListener('entitySwingArm', onSwing)
     bot.removeListener('entityHurt', onHurt)
     bot._client?.removeListener('set_cooldown', onCooldown)
+    if (version12111) bot._client.removeListener('entity_velocity', onLocalVelocity)
+    for (const packet of GROUND_STATE_PACKETS) bot._client?.removeListener(packet, onRemoteGround)
     shielding = false
     attackQueued = null
   })
   return {
+    busy: () => special.active() || special.pending() || waterControl || waterClutch.busy() || waterExit.busy(),
     setMode (nextMode, name) {
-      retreatMovement = null
-      finishSprint?.()
+      healing.abort()
       release()
       recentAttacker = null
       mode = nextMode

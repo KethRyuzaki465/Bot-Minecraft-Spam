@@ -1,7 +1,9 @@
 {
-  "host": "26.95.53.170",
+  "host": "localhost",
   "port": 11111,
   "combat_reach_flips": 0,
+  "water_exit_mining": true,
+  "water_bucket_clutch": true,
   "ignore_players": [
     "HanBelgei",
     "KIMOCHURA",

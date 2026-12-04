@@ -10,3 +10,5 @@ test_combat_tick.js
 test_vex_movement.js
 test_healing_retreat.js
 test_retreat_heading.js
+test_water_survival.js
+test_elytra_protocol.js
