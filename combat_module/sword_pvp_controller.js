@@ -13,6 +13,8 @@ const chaseSpread = require('./chase_spread')
 const FightState = require('./fight_state')
 const createWaterExit = require('./water_exit')
 const createWaterBucketClutch = require('./water_bucket_clutch_controller')
+const attributeValue = require('./attribute_value')
+const { solid } = require('./water_utils')
 
 const APPROACH = 2
 const BACKSTEP = 2
@@ -29,6 +31,12 @@ const PLAYER_COMMANDS_1_21_11 = new Map([
   [8, 'start_fall_flying'],
   ['start_elytra_flying', 'start_fall_flying']
 ])
+
+function attackDelay (entity, weapon) {
+  const fallback = weapon.endsWith('_sword') ? 1.6 : weapon.endsWith('_axe') ? 0.8 : 1
+  const rate = attributeValue(entity, 'attack_speed', fallback)
+  return rate > 0 ? 1000 / Math.min(rate, 1024) : Infinity
+}
 
 module.exports = function installCombat (bot, excludedNames, travel, reachFlips = 0, clock = () => performance.now(), random = Math.random) {
   const version12111 = bot.version === '1.21.11'
@@ -106,6 +114,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
       swingReach.onAttack()
     },
     blocked: target => activeItem(target)?.name,
+    recentlyHurt: target => clock() - (hurts.get(target) ?? -Infinity) < 500,
     velocityOf: forecast.velocityOf,
     groundOf
   })
@@ -133,6 +142,9 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   })
 
   function tickHealing (target) {
+    const offhand = bot.inventory.slots[bot.getEquipmentDestSlot('off-hand')]
+    if (target && !healing.busy() && special.pursuitTarget() === target && offhand?.name === TOTEM &&
+        bot.health > 6 && bot.food > 6) return false
     return healing.tick({
       inCombat: mode === 'combat',
       target,
@@ -295,9 +307,10 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
 
   function readOpponent (target, time, dx, dz, gap) {
     const { x, y, z } = target.position
+    const grounded = groundOf(target)
     let radial = 0
     let speed = 0
-    let vertical = target.onGround === false ? target.velocity?.y ?? 0 : 0
+    let vertical = grounded === false ? target.velocity?.y ?? 0 : 0
     if (sample && gap > 0.01 && time > sample.time && time - sample.time <= 250) {
       const scale = 50 / Math.max(50, time - sample.time)
       const vx = (x - sample.x) * scale
@@ -305,7 +318,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
       speed = Math.hypot(vx, vz)
       if (speed <= 2) {
         radial = (vx * dx + vz * dz) / gap
-        vertical = (y - sample.y) * scale || vertical
+        if (!grounded) vertical = (y - sample.y) * scale || vertical
       }
     }
     sample = { x, y, z, time }
@@ -332,7 +345,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
   function opponentCharge (target, now) {
     const swungAt = swings.get(target)
     if (swungAt === undefined) return 0
-    return Math.min(1, (now - swungAt) / (target.heldItem?.name?.endsWith('_axe') ? 1250 : 625))
+    return Math.min(1, (now - swungAt) / attackDelay(target, target.heldItem?.name ?? 'iron_sword'))
   }
 
   function lowerShield () {
@@ -428,7 +441,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     if ((healing.busy() || (!upkeep && !handBusy)) && tickHealing(following ? null : target)) return
     if (mode === 'loot') return
     const dive = forecast.update(isAttackable, tickNumber)
-    if (inventoryFree && dive && dive.damage * 1.15 >= bot.health + (entity.metadata?.[absorptionKey] ?? 0)) {
+    if (inventoryFree && dive && dive.eta <= 6 && dive.damage * 1.15 >= bot.health + (entity.metadata?.[absorptionKey] ?? 0)) {
       const totem = bot.inventory.items().find(item => item.name === TOTEM)
       if (totem && bot.inventory.slots[bot.getEquipmentDestSlot('off-hand')]?.name !== TOTEM) {
         lowerShield()
@@ -438,8 +451,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     }
     if (!target) return release()
     fight.select(following ? null : target)
-    if (inventoryFree && special.tick(target, distance, following, tickNumber,
-      now - Math.max(lastAttack, lastSwap), fight.inCombo(tickNumber))) return
+    if (inventoryFree && special.tick(target, distance, following, tickNumber, fight.inCombo(tickNumber))) return
     if (special.active()) {
       if (bot.currentWindow) special.reset()
       return
@@ -471,7 +483,8 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     const sword = weapon.endsWith('_sword')
     const axe = weapon.endsWith('_axe')
     const readyIn = now - Math.max(lastAttack, lastSwap)
-    const charge = Math.min(1, readyIn / 625)
+    const delay = attackDelay(entity, weapon)
+    const charge = delay === Infinity ? 0 : Math.min(1, readyIn / delay)
     const { x, z } = target.position
     const dx = x - entity.position.x
     const dz = z - entity.position.z
@@ -501,7 +514,7 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     const sinceAttack = now - lastAttack
     const combo = !webbed && sprintHitTarget === target && comboHitsLeft > 0 && sinceAttack <= 1000
     const swingCharge = combo && ping > 100 ? 0.98 : 0.95
-    if (!webbed && (sword || axe) && holdShield(target, distance, axe ? Math.min(1, readyIn / 1250) : charge, combo, opponent, now, aim)) return
+    if (!webbed && (sword || axe) && holdShield(target, distance, charge, combo, opponent, now, aim)) return
     lowerShield()
     if (sword && !webbed && !bot.currentWindow) tryJumpReset(entity, target, now, charge, distance, dx, dz, gap)
     const tap = sword && combo && wTap.shouldStopSprint(charge)
@@ -512,23 +525,28 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
     const holding = holdingSprint && !advancing && distance >= BACKSTEP
     const releasing = tap || (sinceAttack < (combo ? SPRINT_HOLD + SPRINT_RELEASE : SPRINT_RELEASE) && !holding && !fleeing)
     const still = webbed || critUntil !== null
-    const forward = !still && !releasing && (holding || fleeing || !strikeAim || distance > APPROACH)
+    let forward = !still && !releasing && (holding || fleeing || !strikeAim || distance > APPROACH)
     const back = !still && (releasing ? advancing : distance < BACKSTEP && !forward)
-    const sideways = !still && !releasing && !forward
     const offset = strafe.yawOffset(combo ? 34 : 18)
     const left = offset > 0
     const slope = Math.tan(offset)
-    const movementAim = forward && !fleeing && !holding
+    let movementAim = forward && !fleeing && !holding
       ? aim.offset(-dz * slope, 0, dx * slope)
       : aim
+    if (forward && movementBlocked(entity, movementAim.x - entity.position.x, movementAim.z - entity.position.z)) {
+      forward = false
+      movementAim = aim
+    }
+    const side = left ? 1 : -1
+    const sideways = !still && !releasing && !forward && !movementBlocked(entity, side * dz, -side * dx)
 
     bot.setControlState('forward', forward)
-    bot.setControlState('back', back)
+    bot.setControlState('back', back && !movementBlocked(entity, -dx, -dz))
     bot.setControlState('left', sideways && left)
     bot.setControlState('right', sideways && !left)
     bot.setControlState('sprint', forward && !releasing)
 
-    const attackReady = sword ? wTap.canAttack(charge) && charge >= swingCharge : readyIn >= (axe ? 1250 : 1000)
+    const attackReady = sword ? wTap.canAttack(charge) && charge >= swingCharge : charge >= 1
     const barStart = bot.QUICK_BAR_START ?? 36
     const axeSlot = sword && opponent.shieldRead && Number.isInteger(bot.quickBarSlot)
       ? bot.inventory.slots.slice(barStart, barStart + 9).findIndex(item => item?.name.endsWith('_axe'))
@@ -587,6 +605,13 @@ module.exports = function installCombat (bot, excludedNames, travel, reachFlips 
 
   function pointAt (aim) {
     bot.lookAt(aim, true).catch(error => bot.emit('error', error))
+  }
+
+  function movementBlocked (entity, x, z) {
+    const length = Math.hypot(x, z)
+    if (!entity.onGround || length < 0.0001) return false
+    const feet = entity.position.offset(0.55 * x / length, 0, 0.55 * z / length)
+    return solid(bot.blockAt(feet, false)) || solid(bot.blockAt(feet.offset(0, 1, 0), false))
   }
 
   function setAdvance (forward, sprint) {

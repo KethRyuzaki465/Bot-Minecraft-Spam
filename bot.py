@@ -22,7 +22,7 @@ FIREWORK_ROCKET = 'firework_rocket'
 AERIAL_GEAR = ('elytra', 'mace')
 HEALING_APPLES = ('enchanted_golden_apple', 'golden_apple')
 TOTEM = 'totem_of_undying'
-BOT_NAMES = ['Lechu_fan', 'nasagaming1204']
+BOT_NAMES = ['Lechu_fan'] #'nasagaming1204', 'chanhlam', 'boben6767', 'EXTREMO22R'
 
 
 logging.basicConfig(

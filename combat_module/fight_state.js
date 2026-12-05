@@ -18,11 +18,13 @@ module.exports = class FightState {
     if (!this.target) return
     if (victim === bot && source === this.target) {
       this.outgoing = 0
-      this.incoming = tick - this.lastHurt <= 20 ? this.incoming + 1 : 1
+      if (tick === this.lastHit) this.incoming = 0
+      else if (tick !== this.lastHurt) this.incoming = tick - this.lastHurt <= 20 ? this.incoming + 1 : 1
       this.lastHurt = tick
     } else if (victim === this.target && source === bot) {
       this.incoming = 0
-      this.outgoing = tick - this.lastHit <= 20 ? this.outgoing + 1 : 1
+      if (tick === this.lastHurt) this.outgoing = 0
+      else if (tick !== this.lastHit) this.outgoing = tick - this.lastHit <= 20 ? this.outgoing + 1 : 1
       this.lastHit = tick
     }
   }

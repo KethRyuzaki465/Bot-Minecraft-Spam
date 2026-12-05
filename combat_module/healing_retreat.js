@@ -1,5 +1,7 @@
 'use strict'
 
+const attributeValue = require('./attribute_value')
+
 const FLEE_OFFSETS = [0, 25, -25, 50, -50, 75, -75, 105, -105, 135, -135].map(angle => angle * Math.PI / 180)
 const LOOK_STEP = Math.PI / 1200
 const RUNWAY_HAZARDS = new Set([
@@ -168,13 +170,7 @@ module.exports.createController = function createHealingController (bot, {
   }
 
   function maxHealth () {
-    const attributes = bot.entity.attributes
-    const health = attributes?.['minecraft:max_health'] ?? attributes?.max_health ?? attributes?.['generic.max_health']
-    if (!health) return 20
-    const modifiers = health.modifiers ?? []
-    const base = health.value + modifiers.filter(mod => mod.operation === 0).reduce((sum, mod) => sum + mod.amount, 0)
-    const scaled = base * (1 + modifiers.filter(mod => mod.operation === 1).reduce((sum, mod) => sum + mod.amount, 0))
-    return modifiers.filter(mod => mod.operation === 2).reduce((value, mod) => value * (1 + mod.amount), scaled)
+    return attributeValue(bot.entity, 'max_health', 20)
   }
 
   function predictedHealth () {

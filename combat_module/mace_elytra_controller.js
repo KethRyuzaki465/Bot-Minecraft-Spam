@@ -7,14 +7,16 @@ const MACE = 'mace'
 const ROCKET = 'firework_rocket'
 const WIND = 'wind_charge'
 const RAD = Math.PI / 180
+const MACE_ENCHANT_WEIGHT = { density: 10, breach: 4, wind_burst: 6, smite: 1, fire_aspect: 1.5, unbreaking: 0.5 }
 const flight = state => state?.kind === 'follow' || state?.kind === 'flight-smash'
 
-module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocked, velocityOf, groundOf }) {
+module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocked, recentlyHurt, velocityOf, groundOf }) {
   let action = null
   let pending = false
   let ended = false
   let retryAt = 0
   let windReady = 0
+  let windMaceReady = 0
   let orbitalReady = 0
 
   const slot = name => bot.getEquipmentDestSlot(name)
@@ -27,6 +29,26 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
   const live = () => !ended && bot.entity && bot.health > 0 && !bot.currentWindow
   const openAbove = (entity, height) => !bot.world.raycast(
     entity.position.offset(0, entity.eyeHeight ?? 1.62, 0), entity.position.scaled(0).offset(0, 1, 0), height)
+
+  function bestMace () {
+    let best
+    let bestScore = -Infinity
+    for (const stack of items()) {
+      if (stack.name !== MACE) continue
+      const enchants = stack.enchants
+      let score = 6
+      for (const enchantment of Array.isArray(enchants) ? enchants : enchants?.enchantments ?? []) {
+        const name = enchantment.name ?? bot.registry?.enchantments?.[enchantment.id]?.name
+        const level = enchantment.level ?? enchantment.lvl
+        score += name === 'mending' ? 5 : (MACE_ENCHANT_WEIGHT[name] ?? 0.3) * level
+      }
+      if (score > bestScore) {
+        best = stack
+        bestScore = score
+      }
+    }
+    return best
+  }
 
   function run (operation) {
     pending = true
@@ -117,7 +139,18 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
     return true
   }
 
-  function tick (target, distance, following, now, readyIn, inCombo) {
+  function reopenWings (state, now) {
+    const wings = items().find(usableElytra)
+    if (!wings || !bot.elytraFly) return false
+    state.chestSlot = wings.slot
+    state.recoverAt = now
+    state.glideAt = now
+    state.phase = 'recover'
+    run(() => { if (valid(state)) return bot.equip(wings, 'torso') })
+    return true
+  }
+
+  function tick (target, distance, following, now, inCombo) {
     if (action && ((action.kind === 'follow') !== following || action.entity !== bot.entity)) reset()
     if (action && !action.cancelled && action.target !== target) {
       if (flight(action) && bot.entity.elytraFlying && target && distance <= 50) {
@@ -126,6 +159,7 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
         action.start = now
         action.blockedTicks = 0
         action.detour = null
+        action.reboundFlight = false
       } else reset()
     }
     if (cleanup(target) || pending) return true
@@ -160,13 +194,13 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
             }
           }
         }
-        if (!kind && item(MACE) && !slowFall(entity)) {
+        if (!kind && bestMace() && !slowFall(entity)) {
           if (canFly && (entity.elytraFlying || (onGround && distance <= (aerial ? 50 : 40) &&
             rocketCount() >= (aerial ? 2 : 1) && openAbove(entity, 6) &&
             (aerial || openAbove(target, 6)) &&
             (chest?.name !== 'elytra' || items().some(stack => stack.name.endsWith('_chestplate')) ||
               bot.inventory.firstEmptyInventorySlot?.() != null)))) kind = 'flight-smash'
-          else if (distance <= 7 && onGround && now >= windReady && readyIn >= 625 && item(WIND) && openAbove(entity, 3)) kind = 'wind'
+          else if (distance <= 7 && onGround && now >= Math.max(windReady, windMaceReady) && item(WIND) && openAbove(entity, 3)) kind = 'wind'
         }
       }
       if (!kind) return false
@@ -206,7 +240,7 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
       run(async () => {
         if (!valid(state)) return
         use()
-        await equipHand(item(MACE), state)
+        await equipHand(bestMace(), state)
       })
       return true
     }
@@ -219,19 +253,30 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
 
     if (state.phase === 'rebound') {
       if (now - state.hitAt > 6) return finish(now, 10)
-      if (velocity.y < 0.45) return true
+      if (velocity.y < 0.35) return true
+      state.stunnedAt = undefined
+      if (state.kind === 'flight-smash' && reopenWings(state, now)) {
+        state.reboundFlight = true
+        state.start = now
+        return true
+      }
       state.phase = 'smash'
       state.peak = position.y
-      state.stunned = false
     }
 
     if (state.phase === 'recover') {
-      if (entity.elytraFlying || !usableElytra(worn()) || now - state.recoverAt > 6) return finish(now, 6)
-      if (now >= (state.glideAt ?? 0)) {
-        state.glideAt = now + 3
-        run(() => { if (valid(state)) return bot.elytraFly() })
+      if (!entity.elytraFlying) {
+        if (!usableElytra(worn()) || now - state.recoverAt > 10) return finish(now, 6)
+        if (now >= state.glideAt) {
+          state.glideAt = now + 3
+          run(() => { if (valid(state)) return bot.elytraFly() })
+        }
+        return true
       }
-      return true
+      state.phase = dy >= 3.5 && velocity.y <= 0 ? 'dive' : 'launch'
+      state.stalled = 0
+      state.blockedTicks = 0
+      state.detour = null
     }
 
     if (state.phase === 'smash') {
@@ -249,21 +294,17 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
       const strike = aim(target)
       if (!strike) {
         if (state.kind === 'flight-smash' && velocity.y < -0.45 && dy < 8 && (miss > 3 || dy < 3)) {
-          const wings = items().find(usableElytra)
-          if (wings) {
-            state.chestSlot = wings.slot
-            state.recoverAt = now
-            state.glideAt = now
-            state.phase = 'recover'
-            run(() => { if (valid(state)) return bot.equip(wings, 'torso') })
-          }
+          reopenWings(state, now)
         }
         return true
       }
       const inFront = target.yaw == null ||
         -Math.sin(target.yaw) * (position.x - target.position.x) - Math.cos(target.yaw) * (position.z - target.position.z) >= 0
-      const weapon = blocked(target) === 'shield' && inFront && !state.stunned
-        ? items().find(stack => stack.name.endsWith('_axe')) : item(MACE)
+      const mace = bestMace()
+      const axe = blocked(target) === 'shield' && inFront && now - (state.stunnedAt ?? -Infinity) > 3
+        ? items().find(stack => stack.name.endsWith('_axe')) : null
+      if (axe && recentlyHurt(target)) return true
+      const weapon = axe ?? mace
       if (!weapon) return true
       bot.lookAt(strike, true).catch(error => bot.emit('error', error))
       bot.setControlState('forward', false)
@@ -273,13 +314,16 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
         const point = aim(target)
         if (!point) return
         await bot.lookAt(point, true)
-        if (!valid(state)) return
+        if (!valid(state) || bot.entity.onGround || bot.entity.velocity.y >= 0 || bot.entity.elytraFlying) return
+        if (axe) bot.setControlState('sprint', true)
         attack(target)
         if (weapon.name === MACE) {
+          if (state.kind === 'wind') windMaceReady = now + 40
           state.hitAt = now
           state.phase = 'rebound'
         } else {
-          state.stunned = true
+          state.stunnedAt = now
+          if (valid(state) && !bot.entity.onGround) await equipHand(bestMace(), state)
         }
       })
       return true
@@ -304,21 +348,31 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
     if (state.kind === 'follow' && !target.elytraFlying && groundOf(target) && distance < 10) return finish(now)
     const follow = state.kind === 'follow'
     const gap = Math.hypot(position.x - target.position.x, position.z - target.position.z)
-    if (!follow && state.phase === 'launch' && (dy >= (aerial ? 7 : 12) ||
-      (state.boosted && velocity.y < -0.05 && dy >= 5))) state.phase = 'dive'
+    if (!follow && state.phase === 'launch' && (state.reboundFlight
+      ? dy >= 10 || velocity.y <= 0
+      : dy >= (aerial ? 7 : 12) || (state.boosted && velocity.y < -0.05 && dy >= 5))) state.phase = 'dive'
     const climb = !follow && state.phase === 'launch'
+    if (!climb) state.reboundFlight = false
     if (climb && velocity.y < -0.05 && !bot.fireworkRocketDuration && now >= state.rocketAt && !item(ROCKET)) {
       return finish(now, 6)
     }
     const targetVelocity = velocityOf(target)
     const approach = dropApproach(entity, target, targetVelocity)
     const aligned = Math.hypot(approach.x - position.x, approach.z - position.z) <= 2.4
+    // The chest swap stops rocket thrust but preserves upward momentum.
+    if (!follow && !climb && aligned && dy >= 9 && velocity.y > 0.35 && bot.fireworkRocketDuration > 0) {
+      const brake = steer(bot, target.position.offset(0, 2, 0), -80, -65, dy - 3)
+      if (brake?.clear) {
+        look(brake)
+        return true
+      }
+    }
     if (!follow && !climb && dy >= 3.5 && dy <= 14 && aligned && aim(target, distance + 1)) {
       state.phase = 'drop'
       state.dropAt = now
       run(async () => {
         await restoreTorso(state)
-        if (valid(state) && bot.heldItem?.name !== MACE) await equipHand(item(MACE), state)
+        if (valid(state)) await equipHand(bestMace(), state)
       })
       return true
     }
@@ -340,7 +394,7 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
     else if (!state.detour || distance < state.detour.distance - 0.5) state.detour = { distance, since: now }
     else if (now - state.detour.since >= 20) return finish(now, 6)
     look(course)
-    if ((climb || (follow && distance > 9) || (aerial && crossing && dy < 7)) &&
+    if (((climb && !state.reboundFlight) || (follow && distance > 9) || (aerial && crossing && dy < 7)) &&
         course.clear && now >= state.rocketAt && !bot.fireworkRocketDuration && item(ROCKET)) {
       state.rocketAt = now + (follow ? 40 : 20)
       run(async () => {
@@ -351,7 +405,7 @@ module.exports = function createSpecialCombat (bot, { claim, aim, attack, blocke
         }
       })
     } else if (!follow && !climb && bot.heldItem?.name !== MACE) {
-      run(() => equipHand(item(MACE), state))
+      run(() => { if (valid(state)) return equipHand(bestMace(), state) })
     }
     return true
   }

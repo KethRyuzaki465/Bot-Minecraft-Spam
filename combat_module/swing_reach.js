@@ -1,5 +1,7 @@
 'use strict'
 
+const attributeValue = require('./attribute_value')
+
 const MAX_REACH = 4
 
 module.exports = class SwingReach {
@@ -30,17 +32,7 @@ module.exports = class SwingReach {
   }
 
   serverReach (entity) {
-    const reach = entity.attributes?.['player.entity_interaction_range'] ?? entity.attributes?.['minecraft:entity_interaction_range']
-    if (!reach) return 3
-    const modifiers = reach.modifiers ?? []
-    const sum = operation => modifiers.reduce((total, modifier) => (
-      total + (modifier.operation === operation ? modifier.amount : 0)
-    ), 0)
-    const base = reach.value + sum(0)
-    const range = modifiers.reduce((value, modifier) => (
-      modifier.operation === 2 ? value * (1 + modifier.amount) : value
-    ), base * (1 + sum(1)))
-    return Math.min(MAX_REACH, Math.max(0, range))
+    return Math.min(MAX_REACH, Math.max(0, attributeValue(entity, 'entity_interaction_range', 3)))
   }
 
   aim (entity, target, reach) {
